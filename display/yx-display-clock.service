@@ -1,0 +1,13 @@
+[Unit]
+Description=YX_RK3318 front display renderer (clock, texts, animations)
+Documentation=https://github.com/1e1/YX_RK3318
+After=time-sync.target
+Wants=time-sync.target
+
+[Service]
+ExecStart=/usr/local/sbin/yx-display clock
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

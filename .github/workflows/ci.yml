@@ -1,0 +1,11 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  lint-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck -x install.sh first-config.sh dns.sh update.sh auto-updates.sh lib/*.sh apps/*.sh display/yx-display tests/*.sh tests/unit/*.sh
+      - name: Unit tests (fake sysfs)
+        run: tests/unit/test-yx-display.sh

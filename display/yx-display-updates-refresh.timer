@@ -1,0 +1,12 @@
+[Unit]
+Description=YX_RK3318 front display: look for OS updates a few minutes after boot, then every 6 hours
+Documentation=https://github.com/1e1/YX_RK3318
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

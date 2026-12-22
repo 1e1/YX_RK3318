@@ -1,0 +1,589 @@
+#!/usr/bin/env bash
+# yx-display — drive the front LED display of a YX_RK3318 box (H96 Max RK3318…).
+# Uses the mainline Linux tm16xx driver (FD6551 chip) exposed by the Armbian overlay
+# rk3318-box-led-conf5 under /sys/class/leds/display and /sys/class/leds/display::<icon>.
+#
+# Every setting is saved in a small state file (default /var/lib/yx-display/state.conf).
+# The yx-display-clock service ("yx-display clock") renders that state every second: the clock
+# by default, or a text (blinking or not), a rotation of items, an animation, and the "OS updates
+# available" alert. Any program allowed to run this script (Home Assistant included) only changes
+# the state file, so the last command wins and "yx-display mode clock" restores the default.
+#
+# Animations draw arbitrary segment patterns: the driver's character map (map_seg7, one byte per
+# ASCII code, bit 0 = segment a … bit 6 = segment g) has unused codes 0x01-0x1F, which are
+# re-mapped on the fly to the patterns an animation needs.
+set -euo pipefail
+
+LEDS=${YX_LEDS_DIR:-/sys/class/leds}
+STATE=${YX_STATE:-/var/lib/yx-display/state.conf}
+OLD_CONF=/etc/yx-display.conf # location used by the first version
+D=$LEDS/display
+ICONS=(usb wire wifi play pause timer colon)
+EFFECTS=(k2000 equalizer wave rain curtain snake pacman)
+DEFAULT_ALERT=curtain
+
+usage() {
+	cat <<USAGE
+Usage: yx-display <command> [arguments]
+
+What the digits show (rendered by the yx-display-clock service)
+  mode                          print the current mode
+  mode clock                    default mode: the time HH:MM, blinking colon
+  show TEXT [--blink [SEC]]     show up to 4 characters instead of the time;
+                                --blink: blink (forever, or for SEC seconds then steady)
+  blink on|off|SEC              make the shown text blink (SEC: for SEC seconds)
+  rotate SEC ITEM...            cycle through items every SEC seconds;
+                                the item "clock" is the time (e.g.: rotate 5 clock "t 21" "H 45")
+  clear                         blank the digits (empty text mode)
+
+Animations
+  effects                       list the animations: ${EFFECTS[*]}
+  animate EFFECT [SEC]          play an animation for SEC seconds (default 10), then go back;
+                                EFFECT may also be "random"; "animate stop" stops it
+  demo [SEC]                    play every animation in turn (default 4 s each)
+  update-alert [EFFECT|random|off]
+                                print or set the animation shown when OS updates are available
+                                (default: $DEFAULT_ALERT); it alternates with the current display
+  check-updates [--refresh]     count the installable OS updates (root, on the box; --refresh runs
+                                apt-get update first); run by the yx-display-updates timer
+
+Icons and brightness
+  icon NAME on|off|auto         switch an icon on, off, or hand it back to the kernel (auto = real
+                                activity). NAME: usb, wire (wired network), wifi, play, pause, timer,
+                                colon, all
+  brightness [0-N]              read or set the brightness (N = maximum, usually 8)
+  on | off                      switch the whole display on or off (the brightness is kept)
+
+Misc
+  status                        driver, mode, alert and icon status
+  apply                         re-apply the saved icons and brightness
+  clock                         rendering loop (started by the yx-display-clock service)
+  help                          this help
+
+State saved in: $STATE
+In auto mode, icons follow: usb → USB device, wire → network cable plugged in, wifi, play, pause →
+activity of the mmc1, mmc0, mmc2 controllers, timer → nothing, colon → the clock.
+USAGE
+}
+
+die() {
+	echo "$*" >&2
+	exit 2
+}
+
+# Display name -> kernel LED name, and the kernel trigger the overlay gives it ("auto").
+led_of() {
+	case $1 in
+	wire | lan) echo lan ;; wifi | wlan) echo wlan ;; timer | alarm) echo alarm ;;
+	usb | play | pause | colon) echo "$1" ;;
+	*) return 1 ;;
+	esac
+}
+trigger_of() {
+	case $1 in
+	usb) echo usb-host ;; lan) echo stmmac-0:00:link ;; wlan) echo mmc1 ;;
+	play) echo mmc0 ;; pause) echo mmc2 ;; *) echo none ;;
+	esac
+}
+
+# ---- state file ------------------------------------------------------------------------------
+migrate_state() {
+	[[ -f $OLD_CONF && ! -e $STATE && -w $(dirname "$OLD_CONF") ]] || return 0
+	mkdir -p "$(dirname "$STATE")" && mv "$OLD_CONF" "$STATE"
+}
+conf_get() {
+	[[ -r $STATE ]] || return 0
+	sed -n "s/^$1=//p" "$STATE" | tail -n 1
+}
+conf_set() { # conf_set KEY VALUE [KEY VALUE]... — atomic, so the renderer never reads half a file
+	local dir tmp line
+	dir=$(dirname "$STATE")
+	mkdir -p "$dir" 2>/dev/null || true
+	[[ -w $dir ]] || return 0 # read-only (not root): not saved
+	tmp=$(mktemp "$dir/.state.XXXXXX")
+	{
+		if [[ -r $STATE ]]; then
+			local keys=" " k
+			for ((k = 1; k <= $#; k += 2)); do keys+="${!k} "; done
+			while IFS= read -r line; do
+				[[ $keys == *" ${line%%=*} "* ]] || printf '%s\n' "$line"
+			done <"$STATE"
+		fi
+		while (($#)); do
+			printf '%s=%s\n' "$1" "$2"
+			shift 2
+		done
+	} >"$tmp"
+	chmod 644 "$tmp"
+	mv -f "$tmp" "$STATE"
+}
+
+wait_device() {
+	local _
+	for _ in $(seq 1 30); do
+		[[ -w $D/message ]] && return 0
+		sleep 1
+	done
+	echo "Display not found ($D). Is the rk3318-box-led-conf5 overlay active? See: yx-display status" >&2
+	return 1
+}
+
+write_msg() { printf '%s' "${1:0:4}" >"$D/message"; }
+max_brightness() { cat "$D/max_brightness" 2>/dev/null || echo 8; }
+
+# ---- icons and brightness --------------------------------------------------------------------
+set_icon() { # set_icon NAME on|off|auto [nosave]
+	local name=$1 state=$2 led f
+	led=$(led_of "$name") || {
+		echo "Unknown icon: $name (usb, wire, wifi, play, pause, timer, colon, all)" >&2
+		return 2
+	}
+	f=$LEDS/display::$led
+	case $state in
+	on | off)
+		[[ -e $f/trigger ]] && echo none >"$f/trigger"
+		if [[ $state == on ]]; then echo 1 >"$f/brightness"; else echo 0 >"$f/brightness"; fi
+		;;
+	auto)
+		echo 0 >"$f/brightness"
+		[[ $led != colon && -e $f/trigger ]] && trigger_of "$led" >"$f/trigger"
+		;;
+	*)
+		echo "Unknown state: $state (on, off, auto)" >&2
+		return 2
+		;;
+	esac
+	[[ ${3:-save} == save ]] && conf_set "ICON_$led" "$state"
+	return 0
+}
+
+set_brightness() { # set_brightness LEVEL [nosave]
+	local level=$1 max
+	max=$(max_brightness)
+	if [[ ! $level =~ ^[0-9]+$ ]] || ((level > max)); then
+		echo "Brightness: a number from 0 to $max" >&2
+		return 2
+	fi
+	echo "$level" >"$D/brightness"
+	[[ ${2:-save} == save ]] && conf_set BRIGHTNESS "$level"
+	return 0
+}
+
+apply_conf() {
+	local icon state level
+	for icon in usb lan wlan play pause alarm colon; do
+		state=$(conf_get "ICON_$icon")
+		set_icon "$icon" "${state:-auto}" nosave
+	done
+	level=$(conf_get BRIGHTNESS)
+	if [[ $(conf_get POWER) == off ]]; then
+		echo 0 >"$D/brightness"
+	elif [[ -n $level ]]; then
+		set_brightness "$level" nosave
+	fi
+	return 0
+}
+
+# ---- animations ------------------------------------------------------------------------------
+SA=1 SB=2 SC=4 SD=8 SE=16 SF=32 SG=64 # segment bits: a top, b/c right, d bottom, e/f left, g middle
+declare -A GLYPH=()                    # segment pattern -> control code (1..31) currently mapped
+MAP=()
+FR=(0 0 0 0)          # frame being built: one segment pattern per digit
+U=() L=() H=() EQ=() RN=() # half-columns, heights, equalizer and rain states
+
+is_effect() { [[ " ${EFFECTS[*]} random " == *" $1 "* ]]; }
+
+load_map() {
+	read -r -a MAP <<<"$(od -An -v -tu1 "$D/map_seg7" | tr -s ' \n' '  ')"
+	((${#MAP[@]} == 128)) || MAP=()
+	GLYPH=()
+}
+
+write_map() {
+	local fmt
+	printf -v fmt '\\x%02x' "${MAP[@]}"
+	# shellcheck disable=SC2059  # the format is the binary map itself
+	printf "$fmt" >"$D/map_seg7"
+}
+
+push_frame() { # writes FR[0..3] to the display through re-mapped control codes
+	local msg='' p code hex ch dirty=0
+	for p in "${FR[@]}"; do
+		if ((p == 0)); then
+			msg+=' '
+			continue
+		fi
+		code=${GLYPH[$p]:-}
+		if [[ -z $code ]]; then
+			((${#GLYPH[@]} >= 31)) && GLYPH=()
+			code=$((${#GLYPH[@]} + 1))
+			GLYPH[$p]=$code
+			MAP[code]=$p
+			dirty=1
+		fi
+		printf -v hex '%02x' "$code"
+		# shellcheck disable=SC2059  # builds the byte \xNN
+		printf -v ch "\\x$hex"
+		msg+=$ch
+	done
+	((dirty)) && write_map
+	printf '%s' "$msg" >"$D/message"
+}
+
+# The 8 vertical half-column pairs: digit d has a left column (f up, e down) and a right one
+# (b up, c down). U[k]/L[k] = upper/lower half of column k is lit.
+cols_frame() {
+	local d v
+	for d in 0 1 2 3; do
+		v=0
+		((U[2 * d])) && ((v |= SF))
+		((L[2 * d])) && ((v |= SE))
+		((U[2 * d + 1])) && ((v |= SB))
+		((L[2 * d + 1])) && ((v |= SC))
+		FR[d]=$v
+	done
+}
+heights_frame() { # H[k] = 0 empty, 1 lower half, 2 full column
+	local k
+	for k in 0 1 2 3 4 5 6 7; do
+		U[k]=$((H[k] >= 2))
+		L[k]=$((H[k] >= 1))
+	done
+	cols_frame
+}
+
+fx_k2000() { # a full column sweeps back and forth, with a half-column tail
+	local t=$1 p prev
+	p=$((t % 14))
+	if ((p < 8)); then prev=$((p - 1)); else
+		p=$((14 - p))
+		prev=$((p + 1))
+	fi
+	H=(0 0 0 0 0 0 0 0)
+	((prev >= 0 && prev < 8)) && H[prev]=1
+	H[p]=2
+	heights_frame
+}
+fx_equalizer() { # 8 columns go up and down at random, like a VU meter
+	local k
+	((${#EQ[@]} == 8)) || EQ=(0 0 0 0 0 0 0 0)
+	for k in 0 1 2 3 4 5 6 7; do
+		EQ[k]=$((EQ[k] + RANDOM % 3 - 1))
+		((EQ[k] < 0)) && EQ[k]=0
+		((EQ[k] > 2)) && EQ[k]=2
+	done
+	H=("${EQ[@]}")
+	heights_frame
+}
+fx_wave() { # a zigzag wave travels to the right
+	local t=$1 k
+	for k in 0 1 2 3 4 5 6 7; do
+		U[k]=$((((k + t) / 2) % 2 == 0))
+		L[k]=$((!U[k]))
+	done
+	cols_frame
+}
+fx_rain() { # drops fall in random columns, upper half then lower half
+	local k
+	((${#RN[@]} == 8)) || RN=(0 0 0 0 0 0 0 0)
+	for k in 0 1 2 3 4 5 6 7; do
+		case ${RN[k]} in
+		1) RN[k]=2 ;; 2) RN[k]=0 ;; *) RN[k]=$((RANDOM % 100 < 22)) ;;
+		esac
+		U[k]=$((RN[k] == 1))
+		L[k]=$((RN[k] == 2))
+	done
+	cols_frame
+}
+fx_curtain() { # columns open from the centre, then close
+	local t=$1 n k
+	n=$((t % 10))
+	((n > 4)) && n=$((9 - n))
+	for k in 0 1 2 3 4 5 6 7; do H[k]=$(((3 - n < k && k < 4 + n) ? 2 : 0)); done
+	heights_frame
+}
+PERIM=(0:1 1:1 2:1 3:1 3:2 3:4 3:8 2:8 1:8 0:8 0:16 0:32) # digit:segment around the display
+fx_snake() { # a 4-segment snake runs around the display
+	local t=$1 i j d s n=${#PERIM[@]}
+	FR=(0 0 0 0)
+	for i in 0 1 2 3; do
+		j=$(((t - i) % n + n))
+		IFS=: read -r d s <<<"${PERIM[j % n]}"
+		FR[d]=$((FR[d] | s))
+	done
+}
+fx_pacman() { # a chomping "C" crosses the display, eating the pellets (middle bars)
+	local t=$1 pos d
+	pos=$(((t / 2) % 7 - 1))
+	for d in 0 1 2 3; do FR[d]=$(((d > pos) ? SG : 0)); done
+	if ((pos >= 0 && pos < 4)); then
+		FR[pos]=$(((t % 2 == 0) ? (SA | SF | SE | SD) : (SA | SB | SC | SD | SE | SF)))
+	fi
+}
+frame_delay() {
+	case $1 in
+	k2000) echo 0.09 ;; equalizer) echo 0.12 ;; wave) echo 0.15 ;; rain) echo 0.11 ;;
+	curtain) echo 0.12 ;; snake) echo 0.08 ;; pacman) echo 0.18 ;; *) echo 0.12 ;;
+	esac
+}
+
+play_effect() { # play_effect EFFECT SECONDS — blocking
+	local fx=$1 end t=0 delay
+	[[ $fx == random ]] && fx=${EFFECTS[RANDOM % ${#EFFECTS[@]}]}
+	is_effect "$fx" || return 0
+	((${#MAP[@]} == 128)) || load_map
+	((${#MAP[@]} == 128)) || return 0 # no character map: cannot animate
+	delay=$(frame_delay "$fx")
+	end=$((EPOCHSECONDS + $2))
+	[[ -w $LEDS/display::colon/brightness ]] && echo 0 >"$LEDS/display::colon/brightness"
+	while ((EPOCHSECONDS < end)); do
+		"fx_$fx" "$t"
+		push_frame
+		t=$((t + 1))
+		sleep "$delay"
+	done
+	LAST_MSG=__none__ # force the next render to redraw
+}
+
+# Counts the OS packages an upgrade would install (Docker Engine excluded: it has its own
+# automatic updates). Debug::NoLocking lets it run while apt itself holds the lock (apt hook).
+count_os_updates() {
+	if [[ -n ${YX_UPGRADES_CMD:-} ]]; then
+		eval "$YX_UPGRADES_CMD"
+		return
+	fi
+	apt-get -s -o Debug::NoLocking=true full-upgrade 2>/dev/null | grep '^Inst ' | grep -vc 'Docker' || true
+}
+
+# ---- what the digits show --------------------------------------------------------------------
+blink_value() { # on|off|SECONDS -> on|off|<epoch until which it blinks>
+	case $1 in
+	on | off) echo "$1" ;;
+	*[!0-9]* | '') die "Blink: on, off or a number of seconds" ;;
+	*) echo $((EPOCHSECONDS + $1)) ;;
+	esac
+}
+
+load_state() { # loads the state into S_* variables (one read of the file per second)
+	S_MODE=clock S_TEXT='' S_BLINK=off S_ROTATE_S=5 S_ROTATE_ITEMS='' S_COLON=auto
+	S_ANIM='' S_ANIM_UNTIL=0 S_ALERT=$DEFAULT_ALERT S_UPDATES=0 S_ALERT_EVERY=10 S_ALERT_FOR=3
+	S_POWER=on
+	[[ -r $STATE ]] || return 0
+	local k v
+	while IFS='=' read -r k v; do
+		case $k in
+		MODE) S_MODE=$v ;; TEXT) S_TEXT=$v ;; BLINK) S_BLINK=$v ;; POWER) S_POWER=$v ;;
+		ROTATE_S) S_ROTATE_S=$v ;; ROTATE_ITEMS) S_ROTATE_ITEMS=$v ;; ICON_colon) S_COLON=$v ;;
+		ANIM) S_ANIM=$v ;; ANIM_UNTIL) S_ANIM_UNTIL=$v ;; UPDATE_ALERT) S_ALERT=$v ;;
+		UPDATES) S_UPDATES=$v ;; ALERT_EVERY) S_ALERT_EVERY=$v ;; ALERT_FOR) S_ALERT_FOR=$v ;;
+		esac
+	done <"$STATE"
+}
+
+LAST_MSG=__none__
+render() { # render TICK — draws what the state asks for (called every second by the service)
+	local tick=$1 now=$EPOCHSECONDS msg colon=0 blinking=no item cycle
+	load_state
+	if [[ $S_POWER != off ]]; then
+		# A requested animation (animate / demo) plays until its deadline.
+		if [[ -n $S_ANIM ]] && ((now < S_ANIM_UNTIL)); then
+			if [[ $S_ANIM == demo:* ]]; then
+				local per=${S_ANIM#demo:} n=${#EFFECTS[@]} i
+				i=$(((per * n - (S_ANIM_UNTIL - now)) / per)) # elapsed / per: effects in list order
+				((i < 0)) && i=0
+				play_effect "${EFFECTS[i % n]}" 1
+			else
+				play_effect "$S_ANIM" 1
+			fi
+			return 0
+		fi
+		# OS updates available: the alert animation takes the last ALERT_FOR seconds of each cycle.
+		if [[ $S_ALERT != off ]] && ((S_UPDATES > 0)); then
+			cycle=$((S_ALERT_EVERY + S_ALERT_FOR))
+			if ((now % cycle >= S_ALERT_EVERY)); then
+				play_effect "$S_ALERT" $((cycle - now % cycle))
+				return 0
+			fi
+		fi
+	fi
+	case $S_MODE in
+	rotate)
+		local -a items
+		IFS='|' read -r -a items <<<"$S_ROTATE_ITEMS"
+		if ((${#items[@]} == 0)); then item=clock; else
+			item=${items[$(((now / (S_ROTATE_S > 0 ? S_ROTATE_S : 5)) % ${#items[@]}))]}
+		fi
+		;;
+	text) item=$S_TEXT ;;
+	*) item=clock ;;
+	esac
+	if [[ $item == clock ]]; then
+		msg=$(date +%H%M)
+		colon=$((tick % 2))
+	else
+		msg=$item
+		[[ $S_BLINK == on ]] || { [[ $S_BLINK =~ ^[0-9]+$ ]] && ((now < S_BLINK)); } && blinking=yes
+		[[ $blinking == yes ]] && ((tick % 2)) && msg="    "
+	fi
+	[[ $msg != "$LAST_MSG" ]] && write_msg "$msg" && LAST_MSG=$msg
+	if [[ -w $LEDS/display::colon/brightness ]]; then
+		case $S_COLON in
+		on) colon=1 ;; off) colon=0 ;; *) [[ $item == clock ]] || colon=0 ;;
+		esac
+		echo "$colon" >"$LEDS/display::colon/brightness"
+	fi
+}
+
+cmd_clock() {
+	wait_device
+	migrate_state
+	apply_conf
+	trap 'write_msg "    "; [[ $(conf_get ICON_colon) == on ]] || echo 0 >"$LEDS/display::colon/brightness"; exit 0' TERM INT
+	local tick=0
+	while true; do
+		render "$tick"
+		tick=$((tick + 1))
+		sleep 1 &
+		wait $! # lets the TERM trap run at once
+	done
+}
+
+cmd_status() {
+	local overlays led f state blink
+	overlays=$(grep -E '^overlays=' /boot/armbianEnv.txt 2>/dev/null || echo 'overlays=(unknown here)')
+	echo "Armbian overlay : $overlays"
+	echo "tm16xx module   : $(grep -q '^tm16xx ' /proc/modules 2>/dev/null && echo loaded || echo missing)"
+	if [[ ! -d $D ]]; then
+		echo "Display         : MISSING"
+		return 1
+	fi
+	load_state
+	echo "Display         : $(cat "$D/num_chars") characters, message '$(cat "$D/message" | tr -c '[:print:]' '#')'"
+	case $S_MODE in
+	text)
+		blink=$S_BLINK
+		[[ $blink =~ ^[0-9]+$ ]] && blink="until $(date -d "@$blink" +%T 2>/dev/null || echo "$blink")"
+		echo "Mode            : text « $S_TEXT » (blink: $blink)"
+		;;
+	rotate) echo "Mode            : rotate every ${S_ROTATE_S} s: ${S_ROTATE_ITEMS//|/ · }" ;;
+	*) echo "Mode            : clock (time)" ;;
+	esac
+	echo "Update alert    : $S_ALERT (OS updates available: $S_UPDATES)"
+	echo "Brightness      : $(cat "$D/brightness")/$(max_brightness) (saved: $(conf_get BRIGHTNESS), power: $(conf_get POWER))"
+	echo "Clock service   : $(systemctl is-active yx-display-clock 2>/dev/null || echo unknown here)"
+	for name in "${ICONS[@]}"; do
+		led=$(led_of "$name")
+		f=$LEDS/display::$led
+		[[ -d $f ]] || continue
+		state=$(conf_get "ICON_$led")
+		printf '  %-6s %-4s %s\n' "$name" "${state:-auto}" "($(cat "$f/brightness"), trigger $(sed -n 's/.*\[\(.*\)\].*/\1/p' "$f/trigger" 2>/dev/null))"
+	done
+}
+
+migrate_state
+case "${1:-}" in
+status) cmd_status ;;
+mode)
+	if [[ -z ${2:-} ]]; then
+		load_state
+		echo "$S_MODE"
+	elif [[ $2 == clock ]]; then
+		conf_set MODE clock BLINK off ANIM ''
+	else
+		die "Mode: clock, or use show / rotate"
+	fi
+	;;
+show)
+	wait_device
+	text=${2:?missing text}
+	blink=off
+	if [[ ${3:-} == --blink ]]; then blink=$(blink_value "${4:-on}"); fi
+	conf_set MODE text TEXT "${text:0:4}" BLINK "$blink"
+	write_msg "$text"
+	;;
+blink) conf_set BLINK "$(blink_value "${2:?on, off or SECONDS}")" ;;
+rotate)
+	[[ ${2:-} =~ ^[1-9][0-9]*$ && $# -ge 3 ]] || die "Usage: yx-display rotate SECONDS ITEM... (e.g.: rotate 5 clock \"t 21\")"
+	seconds=$2
+	shift 2
+	joined=$(printf '%s|' "$@")
+	conf_set MODE rotate ROTATE_S "$seconds" ROTATE_ITEMS "${joined%|}" BLINK off
+	;;
+clear)
+	wait_device
+	conf_set MODE text TEXT "    " BLINK off
+	write_msg "    "
+	;;
+effects) printf '%s\n' "${EFFECTS[@]}" ;;
+animate)
+	fx=${2:?Usage: yx-display animate EFFECT [SECONDS] (effects: ${EFFECTS[*]} random) | animate stop}
+	if [[ $fx == stop ]]; then
+		conf_set ANIM '' ANIM_UNTIL 0
+	else
+		is_effect "$fx" || die "Unknown effect: $fx (${EFFECTS[*]} random)"
+		[[ ${3:-10} =~ ^[1-9][0-9]*$ ]] || die "Seconds: a positive number"
+		[[ $fx == random ]] && fx=${EFFECTS[RANDOM % ${#EFFECTS[@]}]} # one effect for the whole run
+		conf_set ANIM "$fx" ANIM_UNTIL $((EPOCHSECONDS + ${3:-10}))
+	fi
+	;;
+demo)
+	per=${2:-4}
+	[[ $per =~ ^[1-9][0-9]*$ ]] || die "Seconds: a positive number"
+	conf_set ANIM "demo:$per" ANIM_UNTIL $((EPOCHSECONDS + per * ${#EFFECTS[@]}))
+	;;
+update-alert)
+	if [[ -z ${2:-} ]]; then
+		load_state
+		echo "$S_ALERT"
+	else
+		[[ $2 == off ]] || is_effect "$2" || die "Update alert: ${EFFECTS[*]} random off"
+		conf_set UPDATE_ALERT "$2"
+	fi
+	;;
+check-updates)
+	if [[ ${2:-} == --refresh ]]; then apt-get update -qq >/dev/null 2>&1 || true; fi
+	n=$(count_os_updates)
+	conf_set UPDATES "${n:-0}"
+	echo "${n:-0}"
+	;;
+icon)
+	wait_device
+	[[ -n ${2:-} && -n ${3:-} ]] || {
+		usage >&2
+		exit 2
+	}
+	if [[ $2 == all ]]; then
+		for name in "${ICONS[@]}"; do set_icon "$name" "$3"; done
+	else
+		set_icon "$2" "$3"
+	fi
+	;;
+brightness)
+	wait_device
+	if [[ -z ${2:-} ]]; then cat "$D/brightness"; else
+		set_brightness "$2"
+		conf_set POWER "$([[ $2 == 0 ]] && echo off || echo on)"
+	fi
+	;;
+on)
+	wait_device
+	level=$(conf_get BRIGHTNESS)
+	set_brightness "${level:-$(max_brightness)}" nosave
+	conf_set POWER on
+	;;
+off)
+	wait_device
+	echo 0 >"$D/brightness"
+	conf_set POWER off
+	;;
+apply)
+	wait_device
+	apply_conf
+	;;
+clock) cmd_clock ;;
+-h | --help | help | '') usage ;;
+*)
+	usage >&2
+	exit 2
+	;;
+esac

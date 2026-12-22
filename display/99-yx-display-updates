@@ -1,0 +1,3 @@
+// YX_RK3318: after every apt/dpkg run, recount the available OS updates for the front display
+// (the alert animation stops as soon as the box is up to date). Installed by install.sh.
+DPkg::Post-Invoke { "if [ -x /usr/local/sbin/yx-display ] && command -v systemctl >/dev/null; then systemctl start --no-block yx-display-updates.service >/dev/null 2>&1 || true; fi"; };

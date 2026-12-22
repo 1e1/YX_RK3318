@@ -1,0 +1,9 @@
+[Unit]
+Description=YX_RK3318 front display: count the available OS updates
+Documentation=https://github.com/1e1/YX_RK3318
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/yx-display check-updates
