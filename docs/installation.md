@@ -391,7 +391,7 @@ flowchart LR
     subgraph Main["Manual: sudo /opt/yx-rk3318/update.sh"]
         B["system (apt full-upgrade)<br/>Debian, Armbian, Docker Engine"]
         D["this repository (git pull)"] --> E["yx-display, its services,<br/>timer and apt hook"]
-        F["Home Assistant · WireGuard<br/>· AdGuard Home (containers)"]
+        F["Home Assistant · WireGuard<br/>· AdGuard Home · Music Assistant<br/>(containers)"]
     end
 ```
 
@@ -399,7 +399,7 @@ flowchart LR
 |---|---|---|
 | Debian and Armbian (security, kernel) | only with choice 2 (whole system); with the recommended choice 1, the front display shows an [alert animation](display.md#os-updates-alert) while some are waiting | `update.sh`; choice 2 may reboot the box on its own if a new kernel requires it (adjustable: `sudo armbian-config --cmd UNAT02`) |
 | Docker Engine | with choices 1 and 2; live-restore keeps the containers running | `update.sh` |
-| Containers (Home Assistant, WireGuard, AdGuard Home) | **never** | `update.sh`, or `sudo /opt/yx-rk3318/apps/<app>.sh update` |
+| Containers (Home Assistant, WireGuard, AdGuard Home, Music Assistant) | **never** | `update.sh`, or `sudo /opt/yx-rk3318/apps/<app>.sh update` |
 | This repository and `yx-display` | no | `update.sh` |
 
 The choice is changed with `sudo /opt/yx-rk3318/auto-updates.sh status|docker|all|off` (see

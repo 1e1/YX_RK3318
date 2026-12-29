@@ -26,6 +26,7 @@ flowchart LR
 | DNS | `dns.sh`: DHCP (default) or DNS4EU, through a separate netplan file | netplan is Armbian's network tool; its own files are left untouched |
 | AdGuard Home (optional) | `armbian-config --cmd ADG001` | Armbian module (frees port 53 cleanly); often unnecessary with DNS4EU "ad blocking" |
 | WireGuard | `armbian-config` module `wireguard server` | Armbian module |
+| Music Assistant (optional) | Container (docker compose, official image) | no Armbian module; same update path as Home Assistant |
 | Home Assistant | **Container** (docker compose, official image) | the Armbian module installs *Supervised*, [no longer supported by Home Assistant since 2025.12](https://www.home-assistant.io/blog/2025/05/22/deprecating-core-and-supervised-installation-methods-and-32-bit-systems/); only HA OS and Container are |
 | Display | official `tm16xx` kernel driver + a small clock service | no out-of-tree driver to compile |
 
@@ -63,6 +64,7 @@ flowchart TD
 | [`dns.sh`](dns.sh) | the box's DNS: `status`, `dhcp`, `dns4eu protective\|child\|noads\|child-noads\|unfiltered` |
 | [`apps/homeassistant.sh`](apps/homeassistant.sh) | Home Assistant: `install`, `update`, `status`, `remove` (migrates an existing Supervised install) |
 | [`apps/adguardhome.sh`](apps/adguardhome.sh) | AdGuard Home (optional): `install`, `update`, `status`, `remove` |
+| [`apps/musicassistant.sh`](apps/musicassistant.sh) | Music Assistant (optional, shows DLNA speakers as AirPlay 2): `install [stable\|beta]`, `update`, `status`, `remove` |
 | [`apps/wireguard.sh`](apps/wireguard.sh) | WireGuard: `install [clients]`, `list`, `add`, `delete`, `rename`, `qrcode [name]`, `update`, `status`, `remove` |
 | [`display/yx-display`](display/yx-display) | display command: `mode`, `show [--blink]`, `blink`, `rotate`, `animate`, `demo`, `update-alert`, `icon`, `brightness`, `on`, `off`, `status`… — `yx-display help`; usable from Home Assistant |
 | [`tests/validate-display.sh`](tests/validate-display.sh) | display validation tests (automatic, `--interactive` for the visual checks) |
@@ -77,6 +79,7 @@ flowchart TD
 | [Home Assistant](docs/home-assistant.md) | first steps, integrations, automations, mobile app, backups |
 | [DNS: DHCP or DNS4EU](docs/dns.md) | choosing the DNS for the box and the home, blocking ads without installing anything |
 | [AdGuard Home](docs/adguard-home.md) | optional: customisable blocking, per-device statistics |
+| [Music Assistant](docs/music-assistant.md) | optional: play from an iPhone or a Mac (AirPlay 2) to speakers that only speak DLNA; reconfiguring, updating |
 | [WireGuard](docs/wireguard.md) | remote access: port forwarding, Mac, Windows, Linux, Android, iOS clients… |
 | [Front-panel display](docs/display.md) | default configuration, `yx-display` command, animations, OS updates alert, control from Home Assistant (examples), tests |
 

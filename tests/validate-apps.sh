@@ -10,7 +10,7 @@ fail=0
 run() { "$@" || fail=$((fail + 1)); }
 
 run bash -c 'docker info >/dev/null 2>&1' && ok "Docker is responding."
-for app in homeassistant adguardhome wireguard; do
+for app in homeassistant adguardhome wireguard musicassistant; do
 	if docker inspect "$app" >/dev/null 2>&1; then
 		run "$HERE/apps/$app.sh" status
 	else

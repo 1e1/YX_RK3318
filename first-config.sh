@@ -123,11 +123,13 @@ cat <<TXT
   wireguard      remote access through a VPN
   adguardhome    ad blocking for the whole home — often unnecessary: the DNS4EU "noads"
                  variants do the same job without installing anything (docs/dns.md)
+  musicassistant music server; shows DLNA-only speakers as AirPlay 2 speakers to
+                 iPhones and Macs (docs/music-assistant.md)
 TXT
 want_app() { # want_app NAME DEFAULT
 	if [[ -n $apps ]]; then [[ ,$apps, == *,$1,* ]]; else ask "Install $1?" "$2"; fi
 }
-for app in homeassistant:y wireguard:y adguardhome:n; do
+for app in homeassistant:y wireguard:y adguardhome:n musicassistant:n; do
 	if want_app "${app%:*}" "${app#*:}"; then
 		"$HERE/apps/${app%:*}.sh" install || warn "${app%:*}: failed, see the messages above."
 	fi
