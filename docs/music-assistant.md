@@ -130,5 +130,5 @@ Restore: `remove`, extract the archive into `/armbian`, then `install`.
 | The speaker is not in the iPhone's AirPlay list | iPhone and box on the same network; `docker logs musicassistant 2>&1 \| grep -i airplay`; the speaker is ticked in the AirPlay Receiver |
 | Only one speaker can be picked at a time | the receiver is in classic AirPlay: `stable` channel, or "Receive AirPlay 2" off |
 | Log line "UDP port 319 or 320 is already used" at install | another AirPlay receiver (nqptp, shairport-sync) runs on the box: stop it |
-| Sound cuts out | WiFi: move the box or the speaker closer to the router, or use a cable |
+| A few notes, long silences, then the iPhone takes the sound back | the WiFi link of the box is too weak for the audio going in and out (about 2.5 Mbit/s): `iw dev wlan0 link` should show a signal better than -65 dBm. Turn off **Bluetooth** on the sending iPhone or Mac (it shares the 2.4 GHz radio and was enough to fix it on the tested box), move the box closer to the router, or best, use a cable |
 | Play/pause takes a few seconds | expected (about 5 s of buffering) |
